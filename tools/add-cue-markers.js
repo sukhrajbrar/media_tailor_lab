@@ -45,7 +45,8 @@ function absolutizeTags(line, base) {
 }
 
 // Insert cue markers into a media playlist. Returns { text, placed: [{ requested, at, segIndex }] }
-function markVariant(text, variantUrl, breaks, cueValue) {
+// forcedIndexes: reuse segment positions picked for another rendition (keeps renditions aligned).
+function markVariant(text, variantUrl, breaks, cueValue, forcedIndexes = null) {
   const lines = text.split(/\r?\n/);
   if (lines.some((l) => l.startsWith('#EXT-X-CUE-OUT'))) {
     throw new Error(`${variantUrl} already has CUE-OUT markers`);
@@ -74,21 +75,29 @@ function markVariant(text, variantUrl, breaks, cueValue) {
   if (!segs.length) throw new Error(`${variantUrl} has no segments`);
   const total = t;
 
-  // Resolve break times to segment indexes.
+  // Resolve break times to segment indexes (one entry per requested break, -1 = skipped).
   const insertBefore = new Map(); // segIndex -> requested label
   const placed = [];
-  for (const b of breaks) {
+  const indexes = [];
+  breaks.forEach((b, bi) => {
     let idx;
-    if (b === 'end') idx = segs.length - 1; // post-roll: before the last segment (per MediaTailor docs)
-    else idx = segs.findIndex((s) => s.start >= b - 0.001);
-    if (idx < 0) {
-      console.warn(`  ! break at ${b}s is past the end (${total.toFixed(1)}s) — skipped`);
-      continue;
+    if (forcedIndexes) idx = forcedIndexes[bi];
+    else if (b === 'end') idx = segs.length - 1; // post-roll: before the last segment (per MediaTailor docs)
+    else if (b > total) idx = -1;
+    else {
+      // Nearest segment boundary: encoders often put boundaries a few ms off (299.95 vs 300).
+      idx = 0;
+      segs.forEach((s, i) => { if (Math.abs(s.start - b) < Math.abs(segs[idx].start - b)) idx = i; });
     }
-    if (insertBefore.has(idx)) continue;
+    indexes.push(idx);
+    if (idx < 0 || idx >= segs.length) {
+      if (!forcedIndexes) console.warn(`  ! break at ${b}s is past the end (${total.toFixed(1)}s) — skipped`);
+      return;
+    }
+    if (insertBefore.has(idx)) return; // two breaks snapped to the same boundary
     insertBefore.set(idx, b);
     placed.push({ requested: b, at: segs[idx].start, segIndex: idx });
-  }
+  });
 
   const markerLines = [`#EXT-X-CUE-OUT:${cueValue}`, '#EXT-X-CUE-IN'];
   const firstLineToSeg = new Map(segs.map((s, i) => [s.firstLine, i]));
@@ -101,7 +110,7 @@ function markVariant(text, variantUrl, breaks, cueValue) {
     else if (line.startsWith('#')) out.push(absolutizeTags(line, variantUrl));
     else out.push(line);
   });
-  return { text: out.join('\n'), placed, total, segments: segs.length };
+  return { text: out.join('\n'), placed, indexes, total, segments: segs.length };
 }
 
 async function main() {
@@ -137,18 +146,22 @@ async function main() {
   fs.mkdirSync(args.out, { recursive: true });
   console.log(`master  ${masterUrl}`);
   console.log(`breaks  ${breaks.join(', ')}   cue value ${args.cue}\n`);
-  let reference = null;
+  // Breaks are picked on the first rendition, then the same segment positions are used in every
+  // rendition with the same segment count, so all renditions break at the same point.
+  let ref = null; // { segments, indexes }
   for (const v of variants) {
     const text = await get(v.url);
-    const r = markVariant(text, v.url, breaks, args.cue);
+    let r = markVariant(text, v.url, breaks, args.cue, ref ? ref.indexes : null);
+    if (ref && r.segments !== ref.segments) {
+      console.warn(`  ! ${v.rel} has ${r.segments} segments vs ${ref.segments} — placing its breaks by time instead`);
+      r = markVariant(text, v.url, breaks, args.cue);
+    }
+    if (!ref) ref = { segments: r.segments, indexes: r.indexes };
     const file = path.join(args.out, v.rel);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, r.text + '\n');
-    const where = r.placed.map((p) => `${p.requested}→${p.at.toFixed(2)}s`).join('  ');
+    const where = r.placed.map((p) => `${p.requested}→${p.at.toFixed(2)}s (seg ${p.segIndex})`).join('  ');
     console.log(`  ${v.rel}  (${r.segments} segs, ${r.total.toFixed(1)}s)  breaks: ${where}`);
-    const sig = r.placed.map((p) => p.at.toFixed(2)).join(',');
-    if (reference === null) reference = sig;
-    else if (sig !== reference) console.warn(`  ! break times differ from the first variant (${reference}) — renditions are not segment-aligned`);
   }
   fs.writeFileSync(path.join(args.out, masterName), newMaster.join('\n'));
   console.log(`\nwrote ${variants.length + 1} playlists to ${path.resolve(args.out)}/  (master: ${masterName})`);
